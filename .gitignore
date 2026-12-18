@@ -36,3 +36,7 @@ temp_audio/
 
 # Logs
 *.log
+data/
+*.sqlite3*
+.taste-skill/
+test-output/

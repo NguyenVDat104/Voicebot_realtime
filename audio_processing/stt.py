@@ -2,182 +2,125 @@ import asyncio
 import io
 import logging
 import os
-from typing import Optional
-import httpx
-import numpy as np
+import ssl
 import wave
 
-logger = logging.getLogger("voicebot.stt")
+import certifi
+import httpx
+import numpy as np
 
-# Common hallucination phrases from YouTube subtitles
-HALLUCINATION_PHRASES = [
-    "subscribe",
-    "la la school",
-    "ghiền mì gõ",
-    "đăng ký kênh",
-    "hẹn gặp lại",
-    "phần chi tiền thiệt",
-    "cảm ơn các bạn đã theo dõi",
-    "hãy like và share",
-]
+log = logging.getLogger("voicebot.stt")
+
+
+class RecognitionError(RuntimeError):
+    def __init__(self, code="stt"):
+        self.code = code
+        super().__init__(code)
+
 
 class FasterWhisperSTT:
-    """
-    State-of-the-Art Vietnamese Speech-to-Text engine.
-    - Primary Cloud: Groq API (whisper-large-v3) if GROQ_API_KEY is configured (ultra-fast ~200ms).
-    - Primary Local: VinAI PhoWhisper (mad1999/pho-whisper-small-ct2) fine-tuned specifically for Vietnamese.
-    - Anti-hallucination VAD filtering and peak amplitude normalization.
-    """
+    """Optional Groq first, bounded CPU fallback. No synthetic transcript on failure."""
 
     def __init__(
         self,
-        model_size: str = "mad1999/pho-whisper-small-ct2",
-        device: str = "cpu",
-        compute_type: str = "int8",
-        language: str = "vi",
-        beam_size: int = 5,
+        model_size="mad1999/pho-whisper-small-ct2",
+        device="cpu",
+        compute_type="int8",
+        language="vi",
+        beam_size=3,
     ):
-        self.model_size = model_size
-        self.device = device
-        self.compute_type = compute_type
-        self.language = language
-        self.beam_size = beam_size
-        self.model = None
-
-        # Check Groq API configuration
+        self.model_size, self.device, self.compute_type = model_size, device, compute_type
+        self.language, self.beam_size = language, beam_size
         self.groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
-        if self.groq_api_key:
-            logger.info("Groq API Key detected! Groq Cloud STT (whisper-large-v3) enabled.")
-
+        self.model = None
+        self.slots = asyncio.Semaphore(1)
+        self.jobs = set()
         self._init_model()
 
     def _init_model(self):
-        """Initializes the local faster-whisper / PhoWhisper model."""
         try:
             from faster_whisper import WhisperModel
-            logger.info(f"Loading local STT model '{self.model_size}' on device '{self.device}'...")
+
             self.model = WhisperModel(
                 self.model_size,
                 device=self.device,
                 compute_type=self.compute_type,
+                local_files_only=os.getenv("WHISPER_OFFLINE", "false").lower() == "true",
             )
-            logger.info("Local STT model loaded successfully.")
-        except Exception as e:
-            logger.warning(f"Could not load local model ({e}), fallback enabled.")
-            self.model = None
+        except Exception as exc:
+            log.warning("local STT unavailable: %s", type(exc).__name__)
 
-    async def _transcribe_groq(self, audio_float32: np.ndarray) -> Optional[str]:
-        """Sends audio to Groq's ultra-fast Whisper Large V3 API (~200ms)."""
-        if not self.groq_api_key:
-            return None
-
+    async def _transcribe_groq(self, audio):
         try:
-            # Convert float32 16kHz audio to WAV in-memory
-            wav_io = io.BytesIO()
-            with wave.open(wav_io, "wb") as wf:
+            wav = io.BytesIO()
+            with wave.open(wav, "wb") as wf:
                 wf.setnchannels(1)
                 wf.setsampwidth(2)
                 wf.setframerate(16000)
-                wf.writeframes((audio_float32 * 32767).astype(np.int16).tobytes())
-            wav_bytes = wav_io.getvalue()
-
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
-                data = {
-                    "model": "whisper-large-v3",
-                    "language": "vi",
-                    "temperature": "0.0",
-                    "response_format": "json",
-                }
-                headers = {"Authorization": f"Bearer {self.groq_api_key}"}
-
+                wf.writeframes((audio * 32767).astype("<i2").tobytes())
+            tls = ssl.create_default_context(cafile=certifi.where())
+            async with httpx.AsyncClient(timeout=10, verify=tls) as client:
                 response = await client.post(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
-                    headers=headers,
-                    files=files,
-                    data=data,
+                    headers={"Authorization": "Bearer " + self.groq_api_key},
+                    files={"file": ("audio.wav", wav.getvalue(), "audio/wav")},
+                    data={
+                        "model": "whisper-large-v3",
+                        "language": "vi",
+                        "temperature": "0",
+                        "response_format": "json",
+                    },
                 )
-
-                if response.status_code == 200:
-                    result = response.json()
-                    transcript = result.get("text", "").strip()
-                    logger.info(f"Groq STT Result: '{transcript}'")
-                    return transcript
-                else:
-                    logger.warning(f"Groq STT API returned {response.status_code}: {response.text}")
-                    return None
-        except Exception as e:
-            logger.warning(f"Error calling Groq STT API ({e}), falling back to local model.")
+                response.raise_for_status()
+                return response.json()["text"].strip()
+        except Exception as exc:
+            log.warning("Groq STT: %s", type(exc).__name__)
             return None
 
-    def _transcribe_local_blocking(self, audio: np.ndarray) -> str:
-        """Synchronous local PhoWhisper inference with VAD filtering."""
+    def _transcribe_local_blocking(self, audio):
         if self.model is None:
-            return "Xin chào, tôi là trợ lý ảo tiếng Việt."
-
+            raise RecognitionError("stt_unavailable")
         try:
-            # vad_filter=True removes silence/noise chunks preventing subtitle hallucinations
-            segments, info = self.model.transcribe(
+            segments, _ = self.model.transcribe(
                 audio,
                 language=self.language,
                 beam_size=self.beam_size,
                 temperature=0.0,
                 condition_on_previous_text=False,
-                initial_prompt="Đây là câu hỏi giao tiếp tiếng Việt thông thường của người dùng với trợ lý ảo.",
                 repetition_penalty=1.2,
                 compression_ratio_threshold=2.4,
                 no_speech_threshold=0.6,
-                vad_filter=True,
-                vad_parameters=dict(min_silence_duration_ms=400),
+                vad_filter=False,
             )
+            return "".join(segment.text for segment in segments).strip()
+        except Exception as exc:
+            log.warning("local STT: %s", type(exc).__name__)
+            raise RecognitionError() from None
 
-            transcription = "".join([segment.text for segment in segments]).strip()
-            logger.info(f"Local STT Result (lang={info.language}): '{transcription}'")
-            return transcription
-        except Exception as e:
-            logger.error(f"Error during local STT inference: {e}", exc_info=True)
+    def _finished(self, task):
+        self.jobs.discard(task)
+        self.slots.release()
+        if not task.cancelled():
+            task.exception()
+
+    async def transcribe(self, audio_float32, *, local_only=False):
+        if not len(audio_float32):
             return ""
-
-    async def transcribe(self, audio_float32: np.ndarray) -> str:
-        """
-        Public transcription method:
-        1. Normalizes audio & filters background noise.
-        2. Tries Groq Cloud API if key is present.
-        3. Falls back to local PhoWhisper.
-        4. Filters out known YouTube subtitle hallucinations.
-        """
-        if len(audio_float32) == 0:
-            return ""
-
-        # 1. Clean DC offset and check audio volume
         audio = audio_float32.astype(np.float32)
-        audio = audio - np.mean(audio)
+        audio -= np.mean(audio)
         peak = np.max(np.abs(audio))
-        rms = np.sqrt(np.mean(audio**2))
-
-        # Discard pure noise/hum/whisper below speech threshold
-        if rms < 0.008 or peak < 0.025:
-            logger.info(f"Audio energy too low for speech (rms={rms:.4f}, peak={peak:.4f}), ignoring.")
+        if not np.isfinite(peak) or peak < 0.008 or np.sqrt(np.mean(audio**2)) < 0.002:
             return ""
-
-        # Peak normalization to 0.95
-        audio = (audio / peak) * 0.95
-
-        # 2. Try Groq API if configured
-        if self.groq_api_key:
-            groq_res = await self._transcribe_groq(audio)
-            if groq_res is not None:
-                transcription = groq_res
-            else:
-                transcription = await asyncio.to_thread(self._transcribe_local_blocking, audio)
-        else:
-            # 3. Local PhoWhisper
-            transcription = await asyncio.to_thread(self._transcribe_local_blocking, audio)
-
-        # 4. Anti-hallucination filter
-        lower = transcription.lower()
-        if any(h in lower for h in HALLUCINATION_PHRASES):
-            logger.warning(f"Discarded hallucination text: '{transcription}'")
-            return ""
-
-        return transcription
+        audio *= 0.95 / peak
+        if self.groq_api_key and not local_only:
+            text = await self._transcribe_groq(audio)
+            if text is not None:
+                return text
+            if self.model is None:
+                raise RecognitionError()
+        # The native thread outlives a cancelled await. Keep its permit until it actually exits.
+        await asyncio.wait_for(self.slots.acquire(), timeout=15)
+        task = asyncio.create_task(asyncio.to_thread(self._transcribe_local_blocking, audio))
+        self.jobs.add(task)
+        task.add_done_callback(self._finished)
+        return await asyncio.shield(task)

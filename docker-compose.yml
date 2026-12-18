@@ -1,24 +1,20 @@
 services:
   voicebot:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: voicebot-desktop
+    build: .
     restart: unless-stopped
     ports:
-      - "8000:8000"
-    env_file:
-      - .env
+      - "127.0.0.1:8000:8000"
+    env_file: .env
     environment:
-      - HOST=0.0.0.0
-      - PORT=8000
-      - N8N_HOST_GATEWAY=host.docker.internal
+      HOST: 0.0.0.0
+      PORT: "8000"
+      VOICEBOT_DB: /app/data/voicebot.sqlite3
+      N8N_HOST_GATEWAY: host.docker.internal
     volumes:
-      # Tái sử dụng cache mô hình đã tải trên máy tính để khởi động ngay lập tức
-      - "${USERPROFILE}/.cache/huggingface:/root/.cache/huggingface"
-      - "./static:/app/static"
-      - "./main.py:/app/main.py"
-      - "./services:/app/services"
-      - "./audio_processing:/app/audio_processing"
+      - voicebot-data:/app/data
+      - voicebot-models:/home/voicebotapp/.cache/huggingface
     extra_hosts:
       - "host.docker.internal:host-gateway"
+volumes:
+  voicebot-data:
+  voicebot-models:

@@ -1,6 +1,16 @@
 # Git & Version Control
 .git/
 .gitignore
+.env
+.env.*
+**/.env*
+data/
+**/*.sqlite*
+**/*.db*
+tests/
+test-output/
+.taste-skill/
+docs/
 
 # Python caches & bytecode
 __pycache__/

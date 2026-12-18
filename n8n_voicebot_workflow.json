@@ -20,7 +20,7 @@
     {
       "parameters": {
         "promptType": "define",
-        "text": "=Người dùng nói: {{$json.body.text}} (Phiên: {{$json.body.session_id}})",
+        "text": "={{ $json.body.text }}",
         "options": {
           "systemMessage": "Bạn là trợ lý ảo tiếng Việt thông minh, thân thiện và phản hồi ngắn gọn, súc tích (1-2 câu ngắn). Hãy trả lời tự nhiên như đang nói chuyện trực tiếp, KHÔNG dùng emoji, KHÔNG dùng định dạng markdown in đậm hoặc gạch đầu dòng."
         }
@@ -37,7 +37,7 @@
     {
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={\n  \"session_id\": \"{{$('Webhook (Receive Voicebot Text)').item.json.body.session_id}}\",\n  \"output\": \"{{$json.output}}\"\n}",
+        "responseBody": "={{ { session_id: $('Webhook (Receive Voicebot Text)').item.json.body.session_id, output: $json.output } }}",
         "options": {}
       },
       "id": "node-respond",
@@ -48,6 +48,24 @@
         820,
         300
       ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4o-mini"
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        430,
+        550
+      ],
+      "id": "node-model",
+      "name": "Chat Model"
     }
   ],
   "pinData": {},
@@ -73,15 +91,21 @@
           }
         ]
       ]
+    },
+    "Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent (Conversational LLM)",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
-  "active": true,
+  "active": false,
   "settings": {
     "executionOrder": "v1"
-  },
-  "versionId": "1.0",
-  "meta": {
-    "templateCredsSetupCompleted": true,
-    "instanceId": "voicebot-ai-workflow-template"
   }
 }

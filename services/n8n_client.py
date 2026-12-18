@@ -1,37 +1,68 @@
+"""Webhook transport. Incremental UTF-8 and CR/LF decoding is done by HTTPX."""
+
 import json
-import logging
-from typing import Optional
+import os
+import ssl
+
+import certifi
 import httpx
 
-logger = logging.getLogger("voicebot.n8n")
 
-DEFAULT_ERROR_MESSAGE = "Hệ thống đang bận hoặc chưa thể kết nối đến máy chủ xử lý. Bạn vui lòng thử lại sau nhé."
+class WebhookError(RuntimeError):
+    code = "n8n"
+
+
+def extract(data):
+    if isinstance(data, list):
+        for item in data:
+            yield from extract(item)
+    elif isinstance(data, dict):
+        if "error" in data or data.get("type") == "error":
+            raise WebhookError()
+        for key in ("output", "content", "text", "response", "message", "answer", "delta"):
+            if isinstance(data.get(key), str):
+                yield (
+                    data[key],
+                    key in ("output", "answer", "response") or data.get("type") in ("end", "final"),
+                )
+                return
+
+
+async def records(response):
+    mime = response.headers.get("content-type", "").lower()
+    sse = "text/event-stream" in mime
+    multi = "ndjson" in mime or "jsonl" in mime
+    pending = []
+    size = 0
+    async for line in response.aiter_lines():
+        size += len(line) + 1
+        if size > 1_000_000:
+            raise WebhookError()
+        if line.startswith("data:"):
+            sse = True
+        if sse:
+            if line.startswith("data:"):
+                pending.append(line[5:].removeprefix(" "))
+            elif not line and pending:
+                yield "\n".join(pending), True
+                pending = []
+        elif line.strip():
+            if multi:
+                yield line, False
+            else:
+                pending.append(line)
+    if pending:
+        yield "\n".join(pending), sse
+
 
 class N8NClient:
-    """
-    HTTP client for calling n8n Webhooks with session handling,
-    timeouts, and resilient fallback responses.
-    """
-
-    def __init__(
-        self,
-        webhook_url: str = "http://localhost:5678/webhook/voicebot",
-        timeout: float = 10.0,
-    ):
+    def __init__(self, webhook_url="http://localhost:5678/webhook/voicebot", timeout=30, transport=None):
         self.webhook_url = webhook_url
         self.timeout = timeout
+        self.transport = transport
+        self.tls = ssl.create_default_context(cafile=os.getenv("VOICEBOT_CA") or certifi.where())
 
-    async def stream_message(
-        self,
-        session_id: str,
-        text: str,
-        custom_url: Optional[str] = None,
-    ):
-        """
-        Streams response chunks from n8n webhook (supporting NDJSON and SSE events).
-        Yields text chunks as they arrive from the server in real-time.
-        """
-        target_url = custom_url or self.webhook_url
+    async def stream_message(self, session_id, text):
         payload = {
             "session_id": session_id,
             "sessionId": session_id,
@@ -39,90 +70,38 @@ class N8NClient:
             "chatInput": text,
             "message": text,
         }
-
-        logger.info(f"Streaming request to n8n webhook ({target_url}) for session '{session_id}': '{text}'")
-        timeout = httpx.Timeout(self.timeout, connect=10.0)
-
+        combined = ""
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                async with client.stream(
-                    "POST",
-                    target_url,
-                    json=payload,
-                    headers={"Content-Type": "application/json"},
-                ) as response:
-                    if response.status_code != 200:
-                        logger.error(f"n8n stream error status {response.status_code}")
-                        yield DEFAULT_ERROR_MESSAGE
-                        return
-
-                    buffer = ""
-                    yielded_any = False
-
-                    async for chunk in response.aiter_text():
-                        buffer += chunk
-                        while "\n" in buffer:
-                            line, buffer = buffer.split("\n", 1)
-                            line = line.strip()
-                            if not line:
-                                continue
+            async with httpx.AsyncClient(
+                timeout=self.timeout, transport=self.transport, verify=self.tls
+            ) as client:
+                async with client.stream("POST", self.webhook_url, json=payload) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise WebhookError()
+                    async for record, sse in records(response):
+                        if record.strip() == "[DONE]":
+                            break
+                        # Raw SSE tokens such as "15" must stay strings, even if valid JSON.
+                        if sse and not record.lstrip().startswith(("{", "[")):
+                            data = {"delta": record}
+                        else:
                             try:
-                                data = json.loads(line)
-                                if isinstance(data, dict):
-                                    if data.get("type") == "item" and "content" in data:
-                                        content = data["content"]
-                                        if content:
-                                            yielded_any = True
-                                            yield content
-                                    elif "output" in data:
-                                        yielded_any = True
-                                        yield str(data["output"])
-                                    elif "text" in data:
-                                        yielded_any = True
-                                        yield str(data["text"])
-                            except Exception:
-                                pass
+                                data = json.loads(record)
+                            except ValueError:
+                                # Also accept multiple objects from servers missing the NDJSON header.
+                                data = [json.loads(line) for line in record.splitlines() if line.strip()]
+                        for value, final in extract(data):
+                            if final and combined:
+                                if not value.startswith(combined):
+                                    continue
+                                value = value[len(combined) :]
+                            if value:
+                                combined += value
+                                yield value
+        except (httpx.HTTPError, ValueError, TypeError):
+            raise WebhookError() from None
+        if not combined.strip():
+            raise WebhookError()
 
-                    # If not NDJSON or single JSON response
-                    if buffer.strip() and not yielded_any:
-                        try:
-                            data = json.loads(buffer.strip())
-                            if isinstance(data, dict):
-                                for key in ["text", "output", "response", "message", "answer"]:
-                                    if key in data and isinstance(data[key], str):
-                                        yield data[key].strip()
-                                        return
-                            elif isinstance(data, list) and len(data) > 0:
-                                item = data[0]
-                                if isinstance(item, dict):
-                                    for key in ["text", "output", "response", "message", "answer"]:
-                                        if key in item and isinstance(item[key], str):
-                                            yield item[key].strip()
-                                            return
-                        except Exception:
-                            pass
-                        yield buffer.strip()
-
-        except httpx.TimeoutException:
-            logger.warning(f"Timeout ({self.timeout}s) waiting for n8n streaming response.")
-            yield "Xin lỗi bạn, thời gian phản hồi quá lâu. Bạn vui lòng thử lại nhé."
-        except httpx.ConnectError:
-            logger.warning(f"Could not connect to n8n webhook at {target_url}.")
-            yield f'Tôi đã nghe thấy: "{text}". Hiện tại n8n chưa được kết nối, vui lòng kiểm tra webhook.'
-        except Exception as e:
-            logger.error(f"Unexpected error while streaming from n8n: {e}", exc_info=True)
-            yield DEFAULT_ERROR_MESSAGE
-
-    async def send_message(
-        self,
-        session_id: str,
-        text: str,
-        custom_url: Optional[str] = None,
-    ) -> str:
-        """
-        Sends a request to n8n and returns the complete assembled response string.
-        """
-        chunks = []
-        async for chunk in self.stream_message(session_id, text, custom_url):
-            chunks.append(chunk)
-        return "".join(chunks).strip() or "Tôi đã ghi nhận thông tin của bạn."
+    async def send_message(self, session_id, text):
+        return "".join([part async for part in self.stream_message(session_id, text)]).strip()

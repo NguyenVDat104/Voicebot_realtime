@@ -1,0 +1,8 @@
+services:
+  voicebot:
+    restart: "no"
+    volumes:
+      - ./static:/app/static:ro
+      - ./main.py:/app/main.py:ro
+      - ./services:/app/services:ro
+      - ./audio_processing:/app/audio_processing:ro

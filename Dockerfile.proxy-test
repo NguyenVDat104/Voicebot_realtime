@@ -1,0 +1,7 @@
+# Local smoke-test image only. Never used by production Compose.
+FROM voicebot-acceptance:local
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends nginx openssl && rm -rf /var/lib/apt/lists/*
+COPY nginx.conf /etc/nginx/sites-enabled/default
+ENV WHISPER_OFFLINE=true HF_HUB_OFFLINE=1 ALLOWED_ORIGINS=https://localhost SECURE_COOKIE=true
+CMD ["python","-"]

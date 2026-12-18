@@ -5,6 +5,7 @@ import numpy as np
 
 logger = logging.getLogger("voicebot.vad")
 
+
 class SileroVADDetector:
     """
     Voice Activity Detection using Silero VAD with rolling buffer,
@@ -18,23 +19,25 @@ class SileroVADDetector:
         silence_duration_ms: int = 700,
         min_speech_duration_ms: int = 250,
         pre_speech_padding_ms: int = 250,
+        model=None,
     ):
         self.sample_rate = sample_rate
         self.threshold = threshold
         self.window_size_samples = 512 if sample_rate == 16000 else 256
-        
+
         self.min_silence_samples = int((silence_duration_ms / 1000.0) * sample_rate)
         self.min_speech_samples = int((min_speech_duration_ms / 1000.0) * sample_rate)
         self.pre_speech_samples = int((pre_speech_padding_ms / 1000.0) * sample_rate)
 
-        self.model = None
-        self._init_model()
+        self.model = model
+        self.is_onnx_model = model is not None
+        self.capture_id = None
+        self.last_span = None
 
         # Barge-in configuration
         self.is_bot_speaking = False
         self.is_bot_processing = False
         self.barge_in_speech_samples = 0
-        self.min_barge_in_samples = int(0.24 * sample_rate)  # 240ms (~1 syllable) to trigger barge-in
 
         # Noise resilience & Debouncing
         self.ambient_noise_rms = 0.005
@@ -51,47 +54,47 @@ class SileroVADDetector:
         if not is_speaking and not is_processing:
             self.barge_in_speech_samples = 0
 
-    def set_bargein_mode(self, is_bot_speaking: bool):
-        """Standard Step 2 API: sets sensitivity mode for barge-in detection."""
-        self.set_bot_state(is_speaking=is_bot_speaking, is_processing=False)
-
-    def set_bot_speaking(self, is_speaking: bool):
-        """Compatibility alias for set_bot_state."""
-        self.set_bot_state(is_speaking=is_speaking, is_processing=False)
-
-    def _init_model(self):
-        """Loads Silero VAD model via faster_whisper ONNX or torch.hub, with fallback."""
-        # 1. Try faster_whisper built-in ONNX Silero VAD (lightweight, ~1ms inference)
+    @staticmethod
+    def load_model():
+        """Called once at startup. No network or torch.hub inside a socket."""
         try:
             from faster_whisper.vad import get_vad_model
-            self.model = get_vad_model()
-            self.is_onnx_model = True
-            logger.info("Silero VAD ONNX model loaded successfully via faster_whisper.")
-            return
-        except Exception as e:
-            logger.debug(f"Could not load faster_whisper ONNX VAD: {e}")
 
-        # 2. Try torch.hub
-        try:
-            import torch
-            self.torch = torch
-            self.model, _ = torch.hub.load(
-                repo_or_dir="snakers4/silero-vad",
-                model="silero_vad",
-                force_reload=False,
-                trust_repo=True,
-            )
-            self.model.eval()
-            self.is_onnx_model = False
-            logger.info("Silero VAD model loaded successfully via torch.hub.")
-            return
-        except Exception as e:
-            logger.warning(f"Failed to load Silero VAD via torch ({e}). Falling back to energy-based VAD.")
-            self.model = None
-            self.is_onnx_model = False
+            model = get_vad_model()
+            if {v.name for v in model.session.get_inputs()} != {"input", "h", "c"}:
+                raise ValueError("ONNX input signature")
+            if len(model.session.get_outputs()) != 3:
+                raise ValueError("ONNX output signature")
+            logger.info("VAD mode: Silero ONNX")
+            return model
+        except Exception as exc:
+            logger.warning("VAD mode: RMS (%s)", type(exc).__name__)
+            return None
+
+    @property
+    def mode(self):
+        return "onnx" if self.model is not None else "rms"
+
+    def reset_capture(self, capture_id=None):
+        self.capture_id = capture_id
+        self.reset()
+
+    def flush(self):
+        """Force a boundary without counting leading or trailing silence as speech."""
+        end = self.position + len(self.remainder_buffer)
+        ok = self.voiced_samples_count >= self.min_speech_samples
+        audio = np.concatenate([*self.speech_buffer, self.remainder_buffer]) if ok else None
+        self.reset()
+        self.position = end
+        if ok:
+            self.last_span = (end - len(audio), end)
+        return audio
 
     def reset(self):
         """Resets the internal buffer state for a new session or utterance."""
+        self.position = 0
+        self.last_barge_ms = None
+        self.truncated = False
         self.is_speaking = False
         self.speech_buffer = []
         self.silence_samples = 0
@@ -105,7 +108,7 @@ class SileroVADDetector:
         self._h = np.zeros((1, 1, 128), dtype="float32")
         self._c = np.zeros((1, 1, 128), dtype="float32")
         self._context = np.zeros((1, 64), dtype="float32")
-        
+
         # Ring buffer for pre-speech audio frames
         max_pre_frames = max(1, self.pre_speech_samples // self.window_size_samples)
         self.pre_speech_buffer = deque(maxlen=max_pre_frames)
@@ -116,21 +119,17 @@ class SileroVADDetector:
             try:
                 if getattr(self, "is_onnx_model", False):
                     # Fast streaming ONNX inference with persistent RNN states
-                    inp = np.concatenate((self._context, chunk.reshape(1, -1)), axis=1).astype(np.float32)
+                    inp = np.concatenate((self._context, chunk.reshape(1, -1)), axis=1).astype(
+                        np.float32
+                    )
                     self._context = chunk[-64:].reshape(1, 64).astype(np.float32)
                     out, self._h, self._c = self.model.session.run(
-                        None,
-                        {"input": inp, "h": self._h, "c": self._c}
+                        None, {"input": inp, "h": self._h, "c": self._c}
                     )
-                    return float(out[0])
-                elif hasattr(self, "torch"):
-                    tensor_chunk = self.torch.from_numpy(chunk)
-                    with self.torch.no_grad():
-                        prob = self.model(tensor_chunk, self.sample_rate).item()
-                    return prob
+                    return float(out.reshape(-1)[0])
             except Exception as ex:
-                logger.debug(f"Silero inference error ({ex}), using energy fallback.")
-
+                logger.warning("VAD mode: RMS (%s)", type(ex).__name__)
+                self.model = None
         # Energy-based fallback: compute RMS
         rms = np.sqrt(np.mean(chunk**2) + 1e-8)
         return 0.85 if rms > 0.015 else 0.10
@@ -148,15 +147,22 @@ class SileroVADDetector:
             audio_data = audio_chunk
 
         total_samples = len(audio_data)
+        self.truncated = False
         utterance_completed = None
         barge_in_detected = False
         current_idx = 0
 
         # Adjust sensitivity based on bot state (Acoustic Echo suppression & Barge-in)
         if self.is_bot_speaking:
-            threshold = 0.78  # High confidence required to prevent speaker echo triggering false barge-in
-            min_rms = max(0.035, self.ambient_noise_rms * 3.5)  # Speaker bleed leaking into mic won't exceed this
-            barge_in_target = int(0.55 * self.sample_rate)  # 550ms of sustained speech to confirm intentional human interrupt
+            threshold = (
+                0.78  # High confidence required to prevent speaker echo triggering false barge-in
+            )
+            min_rms = max(
+                0.035, self.ambient_noise_rms * 3.5
+            )  # Speaker bleed leaking into mic won't exceed this
+            barge_in_target = int(
+                0.55 * self.sample_rate
+            )  # 550ms of sustained speech to confirm intentional human interrupt
         elif self.is_bot_processing:
             threshold = 0.65
             min_rms = max(0.020, self.ambient_noise_rms * 2.5)
@@ -170,12 +176,15 @@ class SileroVADDetector:
             window = audio_data[current_idx : current_idx + self.window_size_samples]
             current_idx += self.window_size_samples
 
+            self.position += self.window_size_samples
             rms = np.sqrt(np.mean(window**2) + 1e-8)
             prob = self._calculate_chunk_prob(window)
 
             # Adapt background noise floor during quiet moments
             if not self.is_speaking and prob < 0.25:
-                self.ambient_noise_rms = float(np.clip(0.95 * self.ambient_noise_rms + 0.05 * rms, 0.003, 0.040))
+                self.ambient_noise_rms = float(
+                    np.clip(0.95 * self.ambient_noise_rms + 0.05 * rms, 0.003, 0.040)
+                )
 
             is_speech = (prob >= threshold) and (rms >= min_rms)
 
@@ -183,10 +192,12 @@ class SileroVADDetector:
                 self.consecutive_speech_windows += 1
 
                 # Require at least 2 consecutive speech windows (64ms) to debounce noise clicks/claps
+                if not self.is_speaking and self.consecutive_speech_windows == 1:
+                    self.pre_speech_buffer.append(window)
                 if not self.is_speaking and self.consecutive_speech_windows >= 2:
                     self.is_speaking = True
                     self.speech_buffer = []
-                    self.voiced_samples_count = 0
+                    self.voiced_samples_count = self.window_size_samples
                     # Prepend pre-speech frames for smooth utterance onset
                     for pre_frame in self.pre_speech_buffer:
                         self.speech_buffer.append(pre_frame)
@@ -201,20 +212,29 @@ class SileroVADDetector:
 
                     # Check Barge-in condition
                     if (self.is_bot_speaking or self.is_bot_processing) and barge_in_target > 0:
+                        if not self.barge_in_speech_samples:
+                            # Count the debounce window too, but exclude the pre-speech ring.
+                            lead = 2 if self.consecutive_speech_windows == 2 else 1
+                            self.barge_start = self.position - lead * self.window_size_samples
                         self.barge_in_speech_samples += self.window_size_samples
                         if self.barge_in_speech_samples >= barge_in_target and not barge_in_detected:
-                            logger.info(
-                                f"VAD: Barge-in triggered! User interrupted bot (speaking={self.is_bot_speaking}, processing={self.is_bot_processing}, samples={self.barge_in_speech_samples})"
-                            )
+                            logger.debug("VAD barge-in")
                             barge_in_detected = True
+                            self.last_barge_ms = (
+                                (self.position - self.barge_start) * 1000 / self.sample_rate
+                            )
                             self.barge_in_speech_samples = 0
                     else:
                         self.barge_in_speech_samples = 0
 
-                # Prevent endless recording: cut off at 8 seconds max
-                if self.is_speaking and len(self.speech_buffer) * self.window_size_samples >= 8 * self.sample_rate:
-                    logger.info("VAD: Maximum speech duration (8s) reached. Forcing utterance completion.")
+                # Prevent endless recording: cut off at 30 seconds max
+                if (
+                    self.is_speaking
+                    and len(self.speech_buffer) * self.window_size_samples >= 30 * self.sample_rate
+                ):
+                    self.truncated = True
                     utterance_completed = np.concatenate(self.speech_buffer)
+                    self.last_span = (self.position - len(utterance_completed), self.position)
                     self.is_speaking = False
                     self.speech_buffer = []
                     self.silence_samples = 0
@@ -227,7 +247,9 @@ class SileroVADDetector:
 
                 # Only decay barge-in accumulator if there is sustained silence (>160ms)
                 if self.consecutive_silence_samples >= int(0.16 * self.sample_rate):
-                    self.barge_in_speech_samples = max(0, self.barge_in_speech_samples - self.window_size_samples)
+                    self.barge_in_speech_samples = max(
+                        0, self.barge_in_speech_samples - self.window_size_samples
+                    )
 
                 if self.is_speaking:
                     # Voice was active, now silent
@@ -237,16 +259,17 @@ class SileroVADDetector:
                     if self.silence_samples >= self.min_silence_samples:
                         # Silence threshold exceeded -> Check if actual voiced duration meets minimum
                         logger.debug(
-                            f"VAD: Utterance pause detected. Voiced duration: {self.voiced_samples_count/self.sample_rate:.2f}s."
+                            f"VAD: Utterance pause detected. Voiced duration: {self.voiced_samples_count / self.sample_rate:.2f}s."
                         )
                         if self.voiced_samples_count >= self.min_speech_samples:
                             utterance_completed = np.concatenate(self.speech_buffer)
+                            self.last_span = (self.position - len(utterance_completed), self.position)
                             logger.info(
-                                f"VAD: Utterance completed successfully ({len(utterance_completed)/self.sample_rate:.2f}s total, {self.voiced_samples_count/self.sample_rate:.2f}s voiced)."
+                                f"VAD: Utterance completed successfully ({len(utterance_completed) / self.sample_rate:.2f}s total, {self.voiced_samples_count / self.sample_rate:.2f}s voiced)."
                             )
                         else:
                             logger.info(
-                                f"VAD: Discarded transient noise (only {self.voiced_samples_count/self.sample_rate:.2f}s voiced, needed {self.min_speech_samples/self.sample_rate:.2f}s)."
+                                f"VAD: Discarded transient noise (only {self.voiced_samples_count / self.sample_rate:.2f}s voiced, needed {self.min_speech_samples / self.sample_rate:.2f}s)."
                             )
 
                         # Reset state for next utterance
