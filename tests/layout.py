@@ -121,10 +121,13 @@ def run():
     python = os.getenv("VOICEBOT_TEST_PYTHON", sys.executable)
     port = "18765"
     url = "http://127.0.0.1:" + port
-    proc = subprocess.Popen([python, "-B", "-m", "tests.server", port])
+    local_voice = "--local-voice" in sys.argv
+    proc = subprocess.Popen(
+        [python, "-B", "-m", "tests.server", port] + (["--local-voice"] if local_voice else [])
+    )
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        for _ in range(100):
+        for _ in range(250):
             if proc.poll() is not None:
                 raise RuntimeError("Fixture unavailable")
             try:
@@ -140,8 +143,15 @@ def run():
             )
             page = browser.new_page()
             page.set_default_timeout(15000)
+            if local_voice:
+                from browser_flow import check_offline_voice
+
+                check_offline_voice(page, url)
+                browser.close()
+                return
             if "--flow" not in sys.argv:
                 check(page)
+            page.close()
             if "--flow" in sys.argv or "--all" in sys.argv:
                 from browser_flow import exercise
 

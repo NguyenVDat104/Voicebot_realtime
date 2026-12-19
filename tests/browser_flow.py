@@ -3,21 +3,88 @@
 from playwright.sync_api import expect
 
 
+def check_offline_voice(page, url):
+    """A real Chromium decoder and real Piper, with Edge and the webhook isolated."""
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script("""
+        window.finished = 0
+        window.events = []
+        const play = HTMLMediaElement.prototype.play
+        HTMLMediaElement.prototype.play = function() {
+            this.addEventListener('ended', () => window.finished++, {once:true})
+            return play.call(this)
+        }
+        const Socket = WebSocket
+        window.WebSocket = class extends Socket {
+            constructor(...args) {
+                super(...args)
+                this.addEventListener('message', e => {
+                    if(typeof e.data === 'string') window.events.push(JSON.parse(e.data).type)
+                })
+            }
+        }
+    """)
+    page.goto(url)
+    page.click("#account")
+    page.click("#quickDemoLoginBtn")
+    expect(page.locator("#logout")).to_be_visible()
+    page.fill("#textPromptInput", "Thử đường truyền gián đoạn")
+    page.press("#textPromptInput", "Enter")
+    expect(page.locator("#noticeText")).to_contain_text("giọng dự phòng", timeout=30000)
+    for count in (2, 4):
+        if count == 4:
+            page.get_by_role("button", name="Đọc lại câu trả lời").click()
+        page.wait_for_function("n => window.finished >= n", arg=count, timeout=45000)
+        expect(page.locator("#indicatorText")).to_have_text("Bắt đầu trò chuyện")
+        expect(page.locator("article.assistant")).to_have_count(1)
+        expect(page.locator("#chatContainer")).not_to_contain_text("Có lỗi")
+        events = page.evaluate("window.events")
+        assert events.count("tts_fallback") == count // 2
+        assert events.count("tts_sentence_end") == count == page.evaluate("window.finished")
+        assert events.count("bot_response") == 1
+        assert "tts_error" not in events and "error" not in events
+    assert not errors, errors
+    print("Offline Piper: original and replay, 4 MP3s played, one written response OK", flush=True)
+
+
 def exercise(browser, url):
     context = browser.new_context(permissions=["microphone"])
     page = context.new_page()
-    page.set_default_timeout(6000)
+    page.set_default_timeout(15000)
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
     page.on("console", lambda msg: print(msg.text[:160]) if msg.type == "error" else None)
     page.add_init_script("""
     window.sockets=[]; window.tracks=[];window.urls=new Set();window.played=0
-    const ws=WebSocket;window.WebSocket=class extends ws{constructor(...args){super(...args);sockets.push(this)}}
+    window.pcm=0;window.voiced=0;window.forced=0;window.events=[]
+    const ws=WebSocket;window.WebSocket=class extends ws{
+      constructor(...args){
+        super(...args);sockets.push(this)
+        this.addEventListener('message',e=>{
+          events.push(typeof e.data==='string'?JSON.parse(e.data).type:'audio')
+        })
+      }
+      send(data){
+        if(data instanceof ArrayBuffer) {
+          const a=new Int16Array(data)
+          pcm+=a.length
+          if(a.some(x=>Math.abs(x)>1000))voiced+=a.length
+        }else if(JSON.parse(data).type==='force_utterance_complete')forced++
+        return super.send(data)
+      }
+    }
     const create=URL.createObjectURL.bind(URL),revoke=URL.revokeObjectURL.bind(URL)
     URL.createObjectURL=b=>{const u=create(b);urls.add(u);return u}
     URL.revokeObjectURL=u=>{urls.delete(u);return revoke(u)}
     const play=HTMLMediaElement.prototype.play
-    HTMLMediaElement.prototype.play=function(){played++;return play.call(this)}
+    HTMLMediaElement.prototype.play=function(){
+      played++
+      for(const kind of ['playing','error','ended','waiting','stalled']){
+        this.addEventListener(kind,()=>events.push('media.'+kind))
+      }
+      return play.call(this)
+    }
     // A Web Audio oscillator is the only source reaching the test gateway.
     navigator.mediaDevices.getUserMedia=async()=>{
       const a=new AudioContext(),osc=a.createOscillator(),out=a.createMediaStreamDestination()
@@ -36,12 +103,29 @@ def exercise(browser, url):
     loc = page.locator
 
     def idle():
-        expect(loc("#indicatorText")).to_have_text("Bắt đầu trò chuyện")
+        try:
+            expect(loc("#indicatorText")).to_have_text("Bắt đầu trò chuyện", timeout=15000)
+        except AssertionError:
+            print("Last playback events", page.evaluate("window.events.slice(-24)"), flush=True)
+            raise
 
     def send(text):
         page.fill("#textPromptInput", text)
         page.press("#textPromptInput", "Enter")
         expect(loc("#textPromptInput")).to_have_value("")
+
+    def speak(samples=8000):
+        # Wall time alone doesn't guarantee Web Audio has produced enough input
+        # on a busy host. Require half a second of actual non-silent PCM.
+        releases = page.evaluate("() => { window.pcm=window.voiced=0; return forced }")
+        page.keyboard.down("Space")
+        try:
+            page.wait_for_function("n => window.voiced>=n", arg=samples, timeout=10000)
+        finally:
+            page.keyboard.up("Space")
+        page.wait_for_function("n => forced > n", arg=releases)
+        assert page.evaluate("forced") == releases + 1
+        print("Space PCM, voiced samples, releases", page.evaluate("[pcm,voiced,forced]"), flush=True)
 
     idle()
     assert not page.evaluate("localStorage.getItem('voicebot_token')")
@@ -70,9 +154,7 @@ def exercise(browser, url):
     click("[data-tab=voicebot]")
     page.focus("#main")
     for i in range(3):
-        page.keyboard.down("Space")
-        page.wait_for_timeout(520)
-        page.keyboard.up("Space")
+        speak(24000 if i == 0 else 8000)  # First recording also exercises playback interruption.
         expect(loc("article.assistant")).to_have_count(i + 2)
         page.wait_for_timeout(100)
         expect(loc("#interrupt")).to_be_disabled()
@@ -85,9 +167,7 @@ def exercise(browser, url):
     expect(loc("#indicatorText")).to_have_text("Đang phát")
     click("#interrupt")
     page.focus("#main")
-    page.keyboard.down("Space")
-    page.wait_for_timeout(560)
-    page.keyboard.up("Space")
+    speak()
     expect(loc("article.assistant")).to_have_count(5)
     idle()
     assert page.evaluate("tracks.every(t=>t.readyState==='ended')")
@@ -103,6 +183,7 @@ def exercise(browser, url):
     click("#interrupt")
     click("#mute")
     idle()
+    expect(loc("article.assistant").last).to_contain_text("Đã ngắt")
     page.evaluate("window.late=true")
     page.focus("#main")
     page.keyboard.down("Space")
@@ -208,7 +289,7 @@ def exercise(browser, url):
     page.keyboard.press("Escape")
     expect(loc(".user").last).to_contain_text("Đã ngắt")
     idle()
-    print("Escape before delayed turn acknowledgement OK",flush=True)
+    print("Escape before delayed turn acknowledgement OK", flush=True)
     click("#logout")
     expect(loc("#logout")).to_be_hidden()
     click("#account")

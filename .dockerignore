@@ -9,6 +9,7 @@ data/
 **/*.db*
 tests/
 test-output/
+.voice-models/
 .taste-skill/
 docs/
 

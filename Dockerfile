@@ -8,8 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 ca-cer
     && chown -R voicebotapp:voicebotapp /app/data /home/voicebotapp/.cache
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py .
 COPY audio_processing/ audio_processing/
+RUN python -m audio_processing.voice_model && chown -R voicebotapp:voicebotapp .voice-models
+COPY main.py .
 COPY services/ services/
 COPY static/ static/
 USER voicebotapp

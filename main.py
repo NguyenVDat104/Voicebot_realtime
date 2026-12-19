@@ -23,7 +23,15 @@ from services.store import Store
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 # Never enable URL/request logging for external clients, even for failed calls.
-for name in ("httpx", "httpcore", "faster_whisper", "huggingface_hub", "edge_tts", "uvicorn.access"):
+for name in (
+    "httpx",
+    "httpcore",
+    "faster_whisper",
+    "huggingface_hub",
+    "edge_tts",
+    "piper_tts",
+    "uvicorn.access",
+):
     logging.getLogger(name).setLevel(logging.CRITICAL)
 
 
@@ -86,7 +94,14 @@ def create_app(*, db_path=None, offline=False, origins=None, clock=time.time, id
             url = webhook_url()
             if url and urlsplit(url).scheme in ("http", "https") and urlsplit(url).hostname:
                 state.brain = N8NClient(url, float(os.getenv("N8N_TIMEOUT_SECONDS", "30")))
-            state.tts = EdgeTTSStreamer(pitch=os.getenv("TTS_PITCH", "+0Hz"))
+            try:
+                from audio_processing.local_tts import LocalVietnamese
+
+                local = await asyncio.to_thread(LocalVietnamese)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Piper unavailable: %s", type(exc).__name__)
+                local = None
+            state.tts = EdgeTTSStreamer(pitch=os.getenv("TTS_PITCH", "+0Hz"), local=local)
             state.min_speech = int(os.getenv("VAD_MIN_SPEECH_DURATION_MS", "250"))
             state.vad = await asyncio.to_thread(SileroVADDetector.load_model)
             state.stt = await asyncio.to_thread(
@@ -162,6 +177,7 @@ def create_app(*, db_path=None, offline=False, origins=None, clock=time.time, id
             {
                 "status": "ready" if chat and local else "degraded" if chat else "unavailable",
                 "chat_configured": chat,
+                "tts_local": getattr(app.state.tts, "local", None) is not None,
                 "stt": "groq+local"
                 if cloud and local
                 else "groq"

@@ -5,7 +5,7 @@ import logging
 import time
 from contextlib import aclosing
 
-from audio_processing.tts import SentenceBuffer
+from audio_processing.tts import SentenceBuffer, VoiceRoute
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +74,7 @@ class Turn:
 
     async def consume(self):
         idx = 0
+        route = VoiceRoute(self.tid)
         while (sentence := await self.queue.get()) is not None:
             if self.failed:
                 continue  # drain while still receiving the written answer
@@ -85,14 +86,19 @@ class Turn:
             if self.metrics["tts_start_ms"] is None:
                 self.metrics["tts_start_ms"] = self.elapsed()
             count = 0
+            using_local = route.local
             try:
                 stream = self.conn.state.tts.stream_audio_chunks(
-                    sentence, voice=self.settings.voice, rate=self.settings.rate
+                    sentence, voice=self.settings.voice, rate=self.settings.rate, route=route
                 )
                 async with aclosing(stream):
                     async for chunk in stream:
                         if not chunk:
                             continue
+                        if route.local and not using_local:
+                            using_local = True
+                            if self.conn.v2:
+                                await self.send("tts_fallback", provider="piper")
                         if self.metrics["total_ms"] is None:
                             self.metrics["total_ms"] = self.elapsed()
                             self.metrics["tts_ms"] = self.elapsed() - self.metrics["tts_start_ms"]
@@ -105,9 +111,14 @@ class Turn:
                 if not count:
                     raise RuntimeError()
             except Exception as err:
-                log.warning("turn %.8s tts %s", self.tid, type(err).__name__)
+                log.warning(
+                    "turn %.8s tts %s provider=%s",
+                    self.tid,
+                    type(err).__name__,
+                    "piper" if route.local else "edge-tts",
+                )
                 self.failed = True
-                await self.send("tts_error", partial=bool(count or idx))
+                await self.send("tts_error", partial=bool(count or idx), code="unavailable")
                 continue
             await self.send("tts_sentence_end", sentence_index=idx)
             idx += 1
@@ -142,7 +153,7 @@ class Turn:
                 raise asyncio.TimeoutError()
             if not self.audio_count and not self.failed:
                 self.failed = True
-                await self.send("tts_error", partial=False)
+                await self.send("tts_error", partial=False, code="no_text")
             await self.send("latency_metrics", **self.metrics)
             self.sent = time.monotonic()
             if not self.conn.v2:

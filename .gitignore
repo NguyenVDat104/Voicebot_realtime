@@ -40,3 +40,4 @@ data/
 *.sqlite3*
 .taste-skill/
 test-output/
+.voice-models/

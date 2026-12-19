@@ -15,6 +15,8 @@ if (!(Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 
 Nếu đã có môi trường phù hợp, đặt `$env:VOICEBOT_PYTHON` thành đường dẫn tới python.exe trước khi chạy BAT. BAT ưu tiên biến này, tiếp theo là .venv rồi Python trên PATH. Launcher dùng loopback, kiểm tra cổng và đợi /ready. Nó không cài hay khởi động n8n. Để chạy trực tiếp bằng môi trường đã kích hoạt, dùng `python main.py`. Chú ý HOST trong .env cũ có thể là 0.0.0.0. Để chỉ nghe nội bộ, đặt HOST=127.0.0.1.
 
+Lần đầu, `start.bat` tải mô hình [VAIS1000 tiếng Việt](https://huggingface.co/rhasspy/piper-voices/blob/main/vi/vi_VN/vais1000/medium/MODEL_CARD) khoảng 63 MB vào `.voice-models`. Ứng dụng kiểm tra SHA-256 trước khi dùng. Nếu chạy Python trực tiếp, hãy chạy `python -m audio_processing.voice_model` một lần trước `python main.py`. Lệnh này cũng khôi phục tệp hỏng hoặc bị thiếu. Docker tải mô hình khi build. Máy đã có mô hình hợp lệ có thể dùng giọng dự phòng khi mất mạng. Kiểm tra `tts_local` ở [trang trạng thái](http://127.0.0.1:8000/ready) sau khi khởi động. Giá trị `false` nghĩa là giọng dự phòng chưa sẵn sàng.
+
 Mở [trang ứng dụng](http://127.0.0.1:8000/). Nếu cổng đang có bản cũ, cần dừng bản cũ hoặc chọn PORT khác và sửa ALLOWED_ORIGINS trong môi trường khởi chạy. Không chạy giao diện mới với API cũ. Khi đổi cổng, ví dụ 8010, dùng cùng origin cho suốt phiên.
 
 1. Chọn Đăng nhập → Tạo tài khoản hoặc Dùng thử. Không có tài khoản quản trị hay mật khẩu mặc định. Tên đăng nhập gồm 3–40 chữ cái Latin không dấu, chữ số, dấu chấm, gạch dưới hoặc gạch ngang. Mật khẩu 8–128 ký tự.
@@ -51,6 +53,7 @@ flowchart LR
   K[Gõ chữ] --> N
   N --> C[Hiện chữ]
   N --> Q[Chia câu và hàng đợi] --> T[Edge-TTS] --> A[MP3 từng câu] --> L[Loa]
+  T -- Gián đoạn hoặc âm thanh lỗi --> P[Piper tiếng Việt trên máy] --> A
   V -- Nói chen --> X[Hủy lượt và dừng phát]
 ```
 
@@ -59,6 +62,14 @@ Web Audio lọc cao 85 Hz, lọc thấp 7,5 kHz nếu cần hạ mẫu, nội su
 STT local mặc định PhoWhisper small CT2 trên CPU int8. Lần đầu có thể tải mô hình từ Hugging Face. Dùng WHISPER_OFFLINE=true với cache sẵn có để cấm tải. Nếu cả hai phương thức nhận dạng không dùng được, nhập chữ vẫn hoạt động. Chỉ chạy một suy luận local đồng thời. Hủy lượt không dừng được thread native đã vào suy luận, kết quả cũ bị bỏ. GPU cần môi trường CTranslate2 tương thích riêng, chưa nghiệm thu.
 
 Nội dung hiển thị giữ nguyên. Phần đọc được tách câu khi đủ dấu phân cách, chuyển một số cách viết số và viết tắt, loại ký hiệu định dạng. Hàng đợi 6 câu giúp tổng hợp khi văn bản vẫn đến. Client đợi đủ MP3 một câu mới phát. Mạng trả JSON một lần vẫn phải đợi n8n xong. Đọc lại gọi TTS từ câu trả lời đã lưu, không gọi lại n8n.
+
+### Khi giọng đọc bị ngắt
+
+Mỗi lượt ưu tiên giọng Edge-TTS đã chọn. Khi có [Piper](https://pypi.org/project/piper-tts/1.9.2/) trên máy, server đợi và kiểm tra từng đoạn MP3 trước khi gửi. Mỗi đoạn đọc tối đa 320 ký tự. Nếu Edge-TTS đóng kết nối, không trả âm thanh, trả MP3 hỏng hoặc mất quá 5 giây, server bỏ dữ liệu dở của đoạn đó. Piper đọc đoạn bị lỗi và các đoạn còn lại của lượt này. Giao diện v2 nhận một sự kiện `tts_fallback` khi có âm thanh dự phòng. Piper có một giọng Việt riêng, áp dụng tốc độ đã chọn. Lượt mới thử lại giọng gốc.
+
+Piper chạy trên CPU và mã hóa MP3 trong RAM. Không gửi nội dung sang nhà cung cấp mới. Nút ngắt hủy việc phát và bỏ kết quả đến muộn. Mỗi tiến trình chỉ chạy một tác vụ Piper cùng lúc. Khi thiếu mô hình, Edge-TTS thử tối đa ba lần trước byte âm thanh đầu tiên. Nếu cả hai cách đều thất bại, văn bản vẫn còn và người dùng có thể chọn **Đọc lại**. Tạo câu trả lời mới vẫn cần n8n hoạt động.
+
+Để tự kiểm tra khi đã cài gói kiểm thử trình duyệt, dùng `python tests/layout.py --local-voice`. Bài thử mô phỏng Edge-TTS ngắt giữa chừng, chạy Piper thật và xác nhận Chromium phát đủ từng câu khi trả lời và Đọc lại. Không dùng hội thoại thật.
 
 ## HTTP và WebSocket
 

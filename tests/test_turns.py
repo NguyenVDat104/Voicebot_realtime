@@ -3,13 +3,14 @@ import os
 import struct
 from contextlib import ExitStack
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import numpy as np
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 import main
+from audio_processing import tts
 
 ORIGIN = "http://testserver"
 HEADERS = {"origin": ORIGIN}
@@ -118,6 +119,63 @@ class Turns(TestCase):
             receive(ws, "tts_all_done")
             ws.send_json({"type": "playback_ended"})
             self.assertEqual(receive(ws, "status")["status"], "listening")
+
+    def test_two_providers_failed_then_replay_recovers(self):
+        backup = AsyncMock(side_effect=ValueError("sensitive local output"))
+        self.app.state.tts = tts.EdgeTTSStreamer(local=backup)
+        with (
+            self.connect() as ws,
+            patch.object(
+                tts.edge_tts, "Communicate", side_effect=ConnectionError("private response")
+            ) as provider,
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            sid = ws.receive_json()["session_id"]
+            ws.send_json({"type": "user_text", "text": "Demo"})
+            tid = receive(ws, "turn_start")["turn_id"]
+            error = receive(ws, "tts_error")
+            self.assertEqual((error["code"], error["partial"]), ("unavailable", False))
+            receive(ws, "tts_all_done")
+            ws.send_json({"type": "playback_ended", "turn_id": tid})
+            receive(ws, "status")
+            chat = self.c.get("/api/conversations/" + sid).json()
+            self.assertEqual(chat["turns"][0]["status"], "error")
+            self.assertIn("Câu thứ hai.", chat["turns"][0]["messages"][-1]["text"])
+            backup.side_effect = None
+            backup.return_value = b"recovered"
+            ws.send_json({"type": "read_again", "source": tid})
+            self.assertEqual(receive(ws, "tts_fallback")["provider"], "piper")
+            self.assertEqual(receive(ws, "binary")[23:], b"recovered")
+            self.assertEqual(receive(ws, "binary")[23:], b"recovered")
+            receive(ws, "tts_all_done")
+            self.assertEqual(self.app.state.brain.inputs, ["Demo"])
+            self.assertEqual(provider.call_count, 2)
+        for text in ("sensitive", "private", "Câu thứ", "Demo"):
+            self.assertNotIn(text, " ".join(logs.output))
+
+    def test_legacy_fallback_preserves_binary_format(self):
+        self.app.state.tts = tts.EdgeTTSStreamer(local=AsyncMock(return_value=b"legacy"))
+        with (
+            self.connect(False) as ws,
+            patch.object(tts.edge_tts, "Communicate", side_effect=ConnectionError),
+            self.assertLogs("audio_processing.tts"),
+        ):
+            ws.receive_json()
+            ws.send_json({"type": "preview", "voice": "vi-VN-HoaiMyNeural", "rate": "-20%"})
+            self.assertEqual(receive(ws, "binary"), b"legacy")
+            receive(ws, "tts_all_done")
+
+    def test_no_readable_text_skips_both_voices(self):
+        class Symbols:
+            async def stream_message(self, *args):
+                yield "🎉"
+
+        self.app.state.brain = Symbols()
+        with self.connect() as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_text", "text": "Test"})
+            self.assertEqual(receive(ws, "tts_error")["code"], "no_text")
+            receive(ws, "tts_all_done")
 
     def test_barge_in_keeps_clip(self):
         with self.connect() as ws:

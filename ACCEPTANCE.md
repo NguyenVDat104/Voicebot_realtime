@@ -1,5 +1,22 @@
 # Biên bản kiểm thử Voicebot · 18/12/2026
 
+## Kiểm tra bổ sung khi Edge-TTS gián đoạn
+
+Bản đối chiếu cho đợt này là `1fd3593`. Đã khởi động lại Voicebot trên 127.0.0.1 cổng 8000 và xác nhận `/ready` trả về `tts_local: true`. Không thay đổi `.env`. Các phép thử dùng câu mẫu, n8n giả và dữ liệu tách riêng. Không dùng cuộc hội thoại của người dùng.
+
+| Bài thử | Kết quả |
+| --- | --- |
+| Tái hiện qua WebSocket v2 | Trước khi sửa, câu thứ hai nhận 0 byte cả ba lần thử và Đọc lại cũng thất bại. Sau khi sửa, Edge-TTS 7.4.2 thực tế đóng kết nối khi đọc câu thứ hai ở cả hai lượt. Piper đọc bù thành công, mỗi lượt có đủ hai MP3 giải mã được. n8n giả được gọi đúng một lần. |
+| Hai giọng ưu tiên | Nghe thử Hoài My và Nam Minh qua Edge-TTS thật trả về MP3 lần lượt 22.320 và 20.736 byte. |
+| Kiểm tra tiếng Việt | PhoWhisper nhận dạng lại đúng các từ trong hai câu mẫu do Piper tạo. Thử thêm 8 văn bản ở tốc độ −20%, 0% và +30%, gồm câu dài, số, phần trăm, tên viết tắt và ngày giờ. 9 đoạn MP3 giải mã được, đều có tín hiệu. Đây là kiểm tra mẫu, chưa đánh giá chất lượng phát âm toàn diện. |
+| Python và DSP | 33 bài unittest qua, gồm dữ liệu rỗng, MP3 hỏng, im lặng, vượt kích thước, ngắt giữa câu, timeout, hủy lúc suy luận, tách lượt, v1/v2, lỗi cả hai bộ đọc và Đọc lại. Ruff, pip check, cú pháp JavaScript và chuyển đổi PCM 16/44,1/48 kHz qua. |
+| Chromium | Đã kiểm tra 14 kích thước. Khi giả lập ngắt Edge giữa câu, trình duyệt phát xong đúng 4 đoạn qua hai lượt và chỉ có một câu trả lời chữ. Các bài thử Space, Esc, bật tắt mic, chặn phát, mất kết nối, đăng nhập, lịch sử, xuất và xóa qua. Bài giữ Space ban đầu phụ thuộc vào chờ cố định 520 ms. Đã đổi sang đếm ít nhất 8.000 mẫu PCM có tín hiệu và xác nhận mỗi lần nhả phím chỉ gửi một lệnh chốt. |
+| Docker và Nginx | Build thành công. Container không có mạng nhận lỗi DNS khi gọi Edge-TTS và tạo được 19.897 byte MP3 tiếng Việt bằng Piper. Kiểm tra giải mã, SQLite, WebSocket, HTTPS, cookie Secure, WSS và cấu hình Compose đều qua. Container thử không có cache PhoWhisper nên báo thiếu STT, độc lập với kiểm tra TTS. |
+
+Chạy lại bằng `python -m unittest discover -s tests`, `node tests/media.mjs`, `python tests/layout.py --all` và `python tests/layout.py --local-voice`. Bộ trình duyệt dùng Chromium của Playwright và FFmpeg. Có thể đặt `VOICEBOT_TEST_PYTHON` trỏ vào môi trường Python của backend nếu cài Playwright riêng. Chưa thử thiết bị mic, loa vật lý hoặc workflow n8n thật.
+
+## Đợt nghiệm thu ban đầu
+
 Bản đối chiếu là `main` tại `0e7e8e5`. Cả hai diff ban đầu trống. Tệp JavaScript đang phục vụ tại cổng 8000 lúc khảo sát trùng bản gốc. Không khởi động lại tiến trình đó, không đổi `.env`, không gửi giọng thật, không chạy workflow thật. Các thử nghiệm dùng DB tạm, host 127.0.0.1 cổng 18765 và container tách mạng. Kiểm tra này chưa thay thế nghiệm thu cuộc gọi trực tiếp.
 
 ## Thay đổi chính

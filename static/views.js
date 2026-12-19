@@ -59,8 +59,13 @@ export class Transcript {
   }
   show(chat,match) {
     this.clear()
-    for(const t of chat.turns)
-      for(const m of t.messages) this.message(m.role,m.text,m.timestamp,t.turn_id,t.status,null,t.kind==='voice')
+    for(const t of chat.turns) {
+      const answered=t.messages.some(m=>m.role==='assistant')
+      for(const m of t.messages) {
+        const status=m.role==='user'&&answered&&t.status==='error'?'complete':t.status
+        this.message(m.role,m.text,m.timestamp,t.turn_id,status,null,t.kind==='voice')
+      }
+    }
     if(match) this.el.querySelector('[data-turn="'+match+'"]')?.scrollIntoView({block:'center'})
     else this.bottom()
   }

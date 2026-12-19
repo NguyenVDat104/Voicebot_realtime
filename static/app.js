@@ -354,7 +354,7 @@ class VoicebotClient {
       clearTimeout(t.timer)
       t.bot?.update(t.reply)
       t.bot?.finish(status)
-      t.user?.finish(status)
+      t.user?.finish(status==='error'&&t.bot?'complete':status)
       this.metrics.add(t,status)
     }
     this.turn=null
@@ -435,9 +435,17 @@ class VoicebotClient {
         if(t.queue.length>40){this.interrupt(true,'error');notify('Phản hồi quá dài. Hãy đọc phần chữ.');return}
         this.playNext(t)
         break
+      case 'tts_fallback':
+        notify(t.kind==='preview'?'Giọng đã chọn tạm thời không khả dụng. Bạn đang nghe giọng dự phòng trên máy.':
+          'Đã chuyển sang giọng dự phòng trên máy cho lượt này.')
+        break
       case 'tts_error':
         t.parts=null;t.error=true
-        notify('Tạo giọng nói bị lỗi. Phần chữ vẫn được giữ.');break
+        if(m.code==='no_text') notify('Câu trả lời không có nội dung để đọc.')
+        else if(t.kind==='preview') notify('Chưa tạo được giọng nói. Hãy thử nghe lại.')
+        else notify(m.partial?'Giọng đọc bị ngắt. Nhấn Đọc lại để nghe từ đầu.':
+          'Chưa tạo được giọng nói. Phần chữ vẫn được giữ, bạn có thể nhấn Đọc lại.')
+        break
       case 'tts_all_done':
       case 'tts_stream_end':
         t.done=true; this.playNext(t);break
